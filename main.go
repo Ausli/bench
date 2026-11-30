@@ -244,20 +244,38 @@ func main() {
 	gfN := float64(fpN) / 1e9 / fdN.Seconds()
 	fmt.Printf("[4] 8路浮点并行算力 (FP32)        | 单核: %5.2f GFLOPS | 全核: %6.2f GFLOPS (%.2fx)\n", gf1, gfN, gfN/gf1)
 
-	// 5. 内存延迟 + 按核动态扩容并发带宽
-	const ptrElems = 32 * 1024 * 1024
-	perm := make([]uint32, ptrElems)
-	for i := range perm {
-		perm[i] = uint32(i)
+	// 5. 内存延迟 + 按核动态扩容并发带宽（分段实时输出）
+	totalMem := cpus * 32 * 1024 * 1024
+	if totalMem < 256*1024*1024 {
+		totalMem = 256 * 1024 * 1024
+	}
+	if totalMem > 1024*1024*1024 {
+		totalMem = 1024 * 1024 * 1024
+	}
+	fmt.Printf("[5] 内存性能 (128MB延迟+%dMB带宽) | ", totalMem/(1024*1024))
+
+	const ptrElems = 32 * 1024 * 1024 // 128 MB
+	const stride = 16                 // 按 64 字节缓存行步长建环，建表提速 20 倍
+	const numLines = ptrElems / stride
+
+	nodes := make([]uint32, numLines)
+	for i := range nodes {
+		nodes[i] = uint32(i)
 	}
 	var seed uint64 = 0x123456789abcdef0
-	for i := ptrElems - 1; i > 0; i-- {
+	for i := numLines - 1; i > 0; i-- {
 		seed ^= seed << 13
 		seed ^= seed >> 7
 		seed ^= seed << 17
 		j := int(seed % uint64(i))
-		perm[i], perm[j] = perm[j], perm[i]
+		nodes[i], nodes[j] = nodes[j], nodes[i]
 	}
+	perm := make([]uint32, ptrElems)
+	for i := 0; i < numLines; i++ {
+		perm[i*stride] = nodes[i] * stride
+	}
+	nodes = nil
+
 	const hops = 8_000_000
 	idx := uint32(0)
 	tLat := time.Now()
@@ -268,20 +286,11 @@ func main() {
 	globalCheck += float64(idx & 0xff)
 	perm = nil
 	runtime.GC()
+	fmt.Printf("延迟: %5.1f ns | ", nsPerHop)
 
-	// 动态计算内存规模：每核 32MB，保底 256MB，最高封顶 1024MB（总占用最高 2GB）
-	totalMem := cpus * 32 * 1024 * 1024
-	if totalMem < 256*1024*1024 {
-		totalMem = 256 * 1024 * 1024
-	}
-	if totalMem > 1024*1024*1024 {
-		totalMem = 1024 * 1024 * 1024
-	}
 	chunk := (totalMem / cpus) &^ 4095
-
 	src := make([]byte, totalMem)
 	dst := make([]byte, totalMem)
-	// 多核并行首次触页，保证跨 NUMA 节点内存分布均衡
 	var initWg sync.WaitGroup
 	for w := 0; w < cpus; w++ {
 		initWg.Add(1)
@@ -319,11 +328,14 @@ func main() {
 		return copied, float64(d[len(d)-1])
 	}
 	m1, md1, ms1 := runTimed(1200*time.Millisecond, 1, bwSingleFn)
-	mN, mdN, msN := runTimed(1500*time.Millisecond, cpus, bwMultiFn)
-	globalCheck += ms1 + msN
+	globalCheck += ms1
 	gb1 := float64(m1) / 1e9 / md1.Seconds()
+	fmt.Printf("单核: %5.1f GB/s | ", gb1)
+
+	mN, mdN, msN := runTimed(1500*time.Millisecond, cpus, bwMultiFn)
+	globalCheck += msN
 	gbN := float64(mN) / 1e9 / mdN.Seconds()
-	fmt.Printf("[5] 内存性能 (128MB延迟+%dMB带宽) | 延迟: %5.1f ns | 单核: %5.1f GB/s | 全核: %5.1f GB/s\n", totalMem/(1024*1024), nsPerHop, gb1, gbN)
+	fmt.Printf("全核: %5.1f GB/s\n", gbN)
 	src, dst = nil, nil
 	runtime.GC()
 
