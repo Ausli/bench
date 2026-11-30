@@ -86,8 +86,9 @@ func detectISA() string {
 	return strings.Join(feats, " ")
 }
 
+// runTimed：带 GC 隔离、worker 预初始化和同步起跑栅栏的计时框架
 func runTimed(dur time.Duration, workers int, makeWorker func(id int) func(done *atomic.Bool) (int64, float64)) (int64, time.Duration, float64) {
-	runtime.GC() // 测前清理上一轮堆内存，避免测试窗口内撞上 GC
+	runtime.GC()
 
 	var readyWg sync.WaitGroup
 	var startWg sync.WaitGroup
@@ -102,9 +103,9 @@ func runTimed(dur time.Duration, workers int, makeWorker func(id int) func(done 
 		startWg.Add(1)
 		go func(id int) {
 			defer startWg.Done()
-			stepFn := makeWorker(id) // Writer/Cipher/Buffer 分配全在计时外完成
+			stepFn := makeWorker(id) // 资源分配与预热全在计时外完成
 			readyWg.Done()
-			<-startCh // 等所有核准备就绪后统一起跑
+			<-startCh // 等待所有核就绪后统一起跑
 			c, s := stepFn(&done)
 			counts[id] = c
 			sums[id] = s
@@ -127,6 +128,30 @@ func runTimed(dur time.Duration, workers int, makeWorker func(id int) func(done 
 		check += sums[i]
 	}
 	return total, dt, check
+}
+
+// 全核短暂预热：提前拉起 Go 线程池并让 CPU 进入稳定睿频，减少第一项冷启动误差
+func warmupCPU(workers int, dur time.Duration) float64 {
+	_, _, check := runTimed(dur, workers, func(id int) func(done *atomic.Bool) (int64, float64) {
+		x := 1.0001 + float64(id)*0.001
+		y := uint64(id + 1)
+		return func(done *atomic.Bool) (int64, float64) {
+			var ops int64
+			for !done.Load() {
+				for i := 0; i < 100_000; i++ {
+					x = x*1.0000001 + 0.0000001
+					y = y*6364136223846793005 + 1442695040888963407
+					if x > 1e6 {
+						x = 1.0001
+					}
+				}
+				ops += 100_000
+				runtime.Gosched()
+			}
+			return ops, x + float64(y&0xff)
+		}
+	})
+	return check
 }
 
 func makeRealisticData(size int) []byte {
@@ -152,68 +177,82 @@ func main() {
 	fmt.Printf("综合性能基准测试 | 系统: %s/%s | 逻辑核数: %d\n", runtime.GOOS, runtime.GOARCH, cpus)
 	fmt.Printf("关键指令集: %s\n", detectISA())
 	fmt.Printf("=================================================================\n")
-	var globalCheck float64
+
+	globalCheck := warmupCPU(cpus, 300*time.Millisecond)
 
 	// 1. 数据压缩 (DEFLATE)
 	compSrc := makeRealisticData(512 * 1024)
-	compFn := func(_ int, done *atomic.Bool) (int64, float64) {
+	makeCompWorker := func(_ int) func(done *atomic.Bool) (int64, float64) {
 		w, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-		var bytesDone int64
-		for !done.Load() {
-			w.Reset(io.Discard)
-			_, _ = w.Write(compSrc)
-			_ = w.Close()
-			bytesDone += int64(len(compSrc))
+		// 提前执行一轮，完成内部哈希表/缓冲区惰性初始化及内存页提交
+		_, _ = w.Write(compSrc)
+		_ = w.Close()
+		return func(done *atomic.Bool) (int64, float64) {
+			var bytesDone int64
+			for !done.Load() {
+				w.Reset(io.Discard)
+				_, _ = w.Write(compSrc)
+				_ = w.Close()
+				bytesDone += int64(len(compSrc))
+			}
+			return bytesDone, float64(bytesDone & 0xff)
 		}
-		return bytesDone, float64(bytesDone & 0xff)
 	}
-	c1, d1, s1 := runTimed(1500*time.Millisecond, 1, compFn)
-	cN, dN, sN := runTimed(1500*time.Millisecond, cpus, compFn)
+	c1, d1, s1 := runTimed(2000*time.Millisecond, 1, makeCompWorker)
+	cN, dN, sN := runTimed(2000*time.Millisecond, cpus, makeCompWorker)
 	globalCheck += s1 + sN
 	mb1 := float64(c1) / 1e6 / d1.Seconds()
 	mbN := float64(cN) / 1e6 / dN.Seconds()
 	fmt.Printf("[1] 数据压缩 (DEFLATE/整数+分支)  | 单核: %6.1f MB/s | 全核: %7.1f MB/s (%.2fx)\n", mb1, mbN, mbN/mb1)
+	compSrc = nil
 
 	// 2. SHA-256 哈希
 	hashSrc := makeRealisticData(1024 * 1024)
-	shaFn := func(_ int, done *atomic.Bool) (int64, float64) {
+	makeShaWorker := func(_ int) func(done *atomic.Bool) (int64, float64) {
 		h := sha256.New()
 		var scratch [32]byte
-		var bytesDone int64
-		var acc float64
-		for !done.Load() {
-			h.Reset()
-			h.Write(hashSrc)
-			sum := h.Sum(scratch[:0])
-			acc += float64(sum[0])
-			bytesDone += int64(len(hashSrc))
+		return func(done *atomic.Bool) (int64, float64) {
+			var bytesDone int64
+			var acc float64
+			for !done.Load() {
+				h.Reset()
+				h.Write(hashSrc)
+				sum := h.Sum(scratch[:0])
+				acc += float64(sum[0])
+				bytesDone += int64(len(hashSrc))
+			}
+			return bytesDone, acc
 		}
-		return bytesDone, acc
 	}
-	sh1, sd1, ss1 := runTimed(1200*time.Millisecond, 1, shaFn)
-	shN, sdN, ssN := runTimed(1200*time.Millisecond, cpus, shaFn)
+	sh1, sd1, ss1 := runTimed(1200*time.Millisecond, 1, makeShaWorker)
+	shN, sdN, ssN := runTimed(1200*time.Millisecond, cpus, makeShaWorker)
 	globalCheck += ss1 + ssN
 	smb1 := float64(sh1) / 1e6 / sd1.Seconds()
 	smbN := float64(shN) / 1e6 / sdN.Seconds()
 	fmt.Printf("[2] SHA-256 哈希吞吐              | 单核: %6.1f MB/s | 全核: %7.1f MB/s (%.2fx)\n", smb1, smbN, smbN/smb1)
+	hashSrc = nil
 
 	// 3. AES-256-CTR 加密
 	aesKey := make([]byte, 32)
 	aesIV := make([]byte, aes.BlockSize)
-	aesFn := func(_ int, done *atomic.Bool) (int64, float64) {
+	makeAesWorker := func(_ int) func(done *atomic.Bool) (int64, float64) {
 		block, _ := aes.NewCipher(aesKey)
 		buf := make([]byte, 512*1024)
 		buf[0] = 42
-		var bytesDone int64
-		for !done.Load() {
-			stream := cipher.NewCTR(block, aesIV)
-			stream.XORKeyStream(buf, buf)
-			bytesDone += int64(len(buf))
+		// 提前触达内存页，避免缺页异常计入测试时间
+		cipher.NewCTR(block, aesIV).XORKeyStream(buf, buf)
+		return func(done *atomic.Bool) (int64, float64) {
+			var bytesDone int64
+			for !done.Load() {
+				stream := cipher.NewCTR(block, aesIV)
+				stream.XORKeyStream(buf, buf)
+				bytesDone += int64(len(buf))
+			}
+			return bytesDone, float64(buf[0])
 		}
-		return bytesDone, float64(buf[0])
 	}
-	ae1, ad1, as1 := runTimed(1200*time.Millisecond, 1, aesFn)
-	aeN, adN, asN := runTimed(1200*time.Millisecond, cpus, aesFn)
+	ae1, ad1, as1 := runTimed(1200*time.Millisecond, 1, makeAesWorker)
+	aeN, adN, asN := runTimed(1200*time.Millisecond, cpus, makeAesWorker)
 	globalCheck += as1 + asN
 	amb1 := float64(ae1) / 1e6 / ad1.Seconds()
 	ambN := float64(aeN) / 1e6 / adN.Seconds()
@@ -227,35 +266,37 @@ func main() {
 		va[i] = float32(i%97) * 0.01
 		vb[i] = float32(i%53) * 0.02
 	}
-	fpuFn := func(_ int, done *atomic.Bool) (int64, float64) {
-		var flops int64
-		var acc float32
-		var iter int
-		for !done.Load() {
-			for r := 0; r < 200; r++ {
-				var s0, s1, s2, s3, s4, s5, s6, s7 float32
-				for i := 0; i < vecLen; i += 8 {
-					s0 += va[i] * vb[i]
-					s1 += va[i+1] * vb[i+1]
-					s2 += va[i+2] * vb[i+2]
-					s3 += va[i+3] * vb[i+3]
-					s4 += va[i+4] * vb[i+4]
-					s5 += va[i+5] * vb[i+5]
-					s6 += va[i+6] * vb[i+6]
-					s7 += va[i+7] * vb[i+7]
+	makeFpuWorker := func(_ int) func(done *atomic.Bool) (int64, float64) {
+		return func(done *atomic.Bool) (int64, float64) {
+			var flops int64
+			var acc float32
+			var iter int
+			for !done.Load() {
+				for r := 0; r < 200; r++ {
+					var s0, s1, s2, s3, s4, s5, s6, s7 float32
+					for i := 0; i < vecLen; i += 8 {
+						s0 += va[i] * vb[i]
+						s1 += va[i+1] * vb[i+1]
+						s2 += va[i+2] * vb[i+2]
+						s3 += va[i+3] * vb[i+3]
+						s4 += va[i+4] * vb[i+4]
+						s5 += va[i+5] * vb[i+5]
+						s6 += va[i+6] * vb[i+6]
+						s7 += va[i+7] * vb[i+7]
+					}
+					acc += (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * 1e-6
+					flops += int64(2 * vecLen)
 				}
-				acc += (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * 1e-6
-				flops += int64(2 * vecLen)
+				iter++
+				if iter&7 == 0 {
+					runtime.Gosched()
+				}
 			}
-			iter++
-			if iter&7 == 0 {
-				runtime.Gosched()
-			}
+			return flops, float64(acc)
 		}
-		return flops, float64(acc)
 	}
-	fp1, fd1, fs1 := runTimed(1500*time.Millisecond, 1, fpuFn)
-	fpN, fdN, fsN := runTimed(1500*time.Millisecond, cpus, fpuFn)
+	fp1, fd1, fs1 := runTimed(1500*time.Millisecond, 1, makeFpuWorker)
+	fpN, fdN, fsN := runTimed(1500*time.Millisecond, cpus, makeFpuWorker)
 	globalCheck += fs1 + fsN
 	gf1 := float64(fp1) / 1e9 / fd1.Seconds()
 	gfN := float64(fpN) / 1e9 / fdN.Seconds()
@@ -329,44 +370,48 @@ func main() {
 	// 按 4MB 子块拷贝 + 每轮主动让出调度点，防止全核 memmove 饿死定时器
 	const bwSubBlock = 4 * 1024 * 1024
 
-	bwSingleFn := func(_ int, done *atomic.Bool) (int64, float64) {
-		var copied int64
-		for !done.Load() {
-			for off := 0; off < totalMem && !done.Load(); off += bwSubBlock {
-				end := off + bwSubBlock
-				if end > totalMem {
-					end = totalMem
+	makeBwSingleWorker := func(_ int) func(done *atomic.Bool) (int64, float64) {
+		return func(done *atomic.Bool) (int64, float64) {
+			var copied int64
+			for !done.Load() {
+				for off := 0; off < totalMem && !done.Load(); off += bwSubBlock {
+					end := off + bwSubBlock
+					if end > totalMem {
+						end = totalMem
+					}
+					n := copy(dst[off:end], src[off:end])
+					copied += int64(2 * n)
 				}
-				n := copy(dst[off:end], src[off:end])
-				copied += int64(2 * n)
+				runtime.Gosched()
 			}
-			runtime.Gosched()
+			return copied, float64(dst[totalMem-1])
 		}
-		return copied, float64(dst[totalMem-1])
 	}
-	bwMultiFn := func(id int, done *atomic.Bool) (int64, float64) {
+	makeBwMultiWorker := func(id int) func(done *atomic.Bool) (int64, float64) {
 		s := src[id*chunk : (id+1)*chunk]
 		d := dst[id*chunk : (id+1)*chunk]
-		var copied int64
-		for !done.Load() {
-			for off := 0; off < len(s) && !done.Load(); off += bwSubBlock {
-				end := off + bwSubBlock
-				if end > len(s) {
-					end = len(s)
+		return func(done *atomic.Bool) (int64, float64) {
+			var copied int64
+			for !done.Load() {
+				for off := 0; off < len(s) && !done.Load(); off += bwSubBlock {
+					end := off + bwSubBlock
+					if end > len(s) {
+						end = len(s)
+					}
+					n := copy(d[off:end], s[off:end])
+					copied += int64(2 * n)
 				}
-				n := copy(d[off:end], s[off:end])
-				copied += int64(2 * n)
+				runtime.Gosched()
 			}
-			runtime.Gosched()
+			return copied, float64(d[len(d)-1])
 		}
-		return copied, float64(d[len(d)-1])
 	}
-	m1, md1, ms1 := runTimed(1200*time.Millisecond, 1, bwSingleFn)
+	m1, md1, ms1 := runTimed(1200*time.Millisecond, 1, makeBwSingleWorker)
 	globalCheck += ms1
 	gb1 := float64(m1) / 1e9 / md1.Seconds()
 	fmt.Printf("单核: %5.1f GB/s | ", gb1)
 
-	mN, mdN, msN := runTimed(1500*time.Millisecond, cpus, bwMultiFn)
+	mN, mdN, msN := runTimed(1500*time.Millisecond, cpus, makeBwMultiWorker)
 	globalCheck += msN
 	gbN := float64(mN) / 1e9 / mdN.Seconds()
 	fmt.Printf("全核: %5.1f GB/s\n", gbN)
