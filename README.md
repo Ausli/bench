@@ -6,35 +6,33 @@
 
 ## 一、 直接下载并测试
 
-> 如使用 **Private 私有仓库**，请直接前往顶部 **[Actions]** 页面最新一条记录最下方的 **Artifacts (`bench-binaries`)** 下载压缩包；**Public 公开仓库**可直接使用下方一行命令。
-
 ### 1. Google Colab
 新建单元格直接运行：
 ```bash
-!curl -fsSL https://github.com/<用户名>/<仓库名>/releases/download/latest/bench_linux_amd64 -o bench && chmod +x bench && ./bench
+!curl -fsSL https://github.com/Ausli/bench/releases/download/latest/bench_linux_amd64 -o bench && chmod +x bench && ./bench
 ```
 
 ### 2. Windows 电脑
 * **方式 A（一行命令）**：打开 PowerShell 运行：
   ```powershell
-  curl.exe -fsSL https://github.com/<用户名>/<仓库名>/releases/download/latest/bench_windows_amd64.exe -o bench.exe; .\bench.exe
+  curl.exe -fsSL https://github.com/Ausli/bench/releases/download/latest/bench_windows_amd64.exe -o bench.exe; .\bench.exe
   ```
   *(如果是 ARM 架构 Windows 笔记本，把上面的 `bench_windows_amd64.exe` 换成 `bench_windows_arm64.exe`。)*
-* **方式 B（手动下载）**：前往本仓库右侧 **[Releases (latest)](https://github.com/<用户名>/<仓库名>/releases/tag/latest)** 下载 `bench_windows_amd64.exe`，在终端运行 `.\bench_windows_amd64.exe`。
+* **方式 B（手动下载）**：前往本仓库 **[Releases (latest)](https://github.com/Ausli/bench/releases/tag/latest)** 下载 `bench_windows_amd64.exe`，在终端运行 `.\bench_windows_amd64.exe`。
 
 ### 3. Mac (Apple Silicon M 系列)
 打开终端直接运行（用 `curl` 下载不会触发系统安全拦截弹窗）：
 ```bash
-curl -fsSL https://github.com/<用户名>/<仓库名>/releases/download/latest/bench_mac_arm64 -o bench && chmod +x bench && ./bench
+curl -fsSL https://github.com/Ausli/bench/releases/download/latest/bench_mac_arm64 -o bench && chmod +x bench && ./bench
 ```
 
 ### 4. Linux 服务器 / ARM 设备
 ```bash
 # x86_64 (普通 Linux 主机)
-curl -fsSL https://github.com/<用户名>/<仓库名>/releases/download/latest/bench_linux_amd64 -o bench && chmod +x bench && ./bench
+curl -fsSL https://github.com/Ausli/bench/releases/download/latest/bench_linux_amd64 -o bench && chmod +x bench && ./bench
 
 # ARM64 (树莓派 / ARM 云服务器)
-curl -fsSL https://github.com/<用户名>/<仓库名>/releases/download/latest/bench_linux_arm64 -o bench && chmod +x bench && ./bench
+curl -fsSL https://github.com/Ausli/bench/releases/download/latest/bench_linux_arm64 -o bench && chmod +x bench && ./bench
 ```
 
 ---
