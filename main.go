@@ -86,26 +86,38 @@ func detectISA() string {
 	return strings.Join(feats, " ")
 }
 
-func runTimed(dur time.Duration, workers int, fn func(id int, done *atomic.Bool) (int64, float64)) (int64, time.Duration, float64) {
-	var done atomic.Bool
-	var wg sync.WaitGroup
+func runTimed(dur time.Duration, workers int, makeWorker func(id int) func(done *atomic.Bool) (int64, float64)) (int64, time.Duration, float64) {
+	runtime.GC() // 测前清理上一轮堆内存，避免测试窗口内撞上 GC
+
+	var readyWg sync.WaitGroup
+	var startWg sync.WaitGroup
+	startCh := make(chan struct{})
+
 	counts := make([]int64, workers)
 	sums := make([]float64, workers)
+	var done atomic.Bool
 
-	timer := time.AfterFunc(dur, func() { done.Store(true) })
-	defer timer.Stop()
-
-	t0 := time.Now()
 	for w := 0; w < workers; w++ {
-		wg.Add(1)
+		readyWg.Add(1)
+		startWg.Add(1)
 		go func(id int) {
-			defer wg.Done()
-			c, s := fn(id, &done)
+			defer startWg.Done()
+			stepFn := makeWorker(id) // Writer/Cipher/Buffer 分配全在计时外完成
+			readyWg.Done()
+			<-startCh // 等所有核准备就绪后统一起跑
+			c, s := stepFn(&done)
 			counts[id] = c
 			sums[id] = s
 		}(w)
 	}
-	wg.Wait()
+
+	readyWg.Wait()
+	timer := time.AfterFunc(dur, func() { done.Store(true) })
+	defer timer.Stop()
+
+	t0 := time.Now()
+	close(startCh)
+	startWg.Wait()
 	dt := time.Since(t0)
 
 	var total int64
