@@ -1,0 +1,62 @@
+name: Build Benchmark Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'main.go'
+      - '.github/workflows/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build All Platforms (Windows / Linux / macOS)
+        run: |
+          mkdir -p dist
+
+          # 1. Windows (Intel/AMD 64位 & ARM64 骁龙本)
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/bench_windows_amd64.exe main.go
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="-s -w" -o dist/bench_windows_arm64.exe main.go
+
+          # 2. Linux / Colab (x86服务器 & 树莓派/ARM云主机)
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o dist/bench_linux_amd64 main.go
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -ldflags="-s -w" -o dist/bench_linux_arm64 main.go
+
+          # 3. macOS (M1/M2/M3/M4芯片 & 老款Intel芯片)
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -ldflags="-s -w" -o dist/bench_mac_arm64 main.go
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -ldflags="-s -w" -o dist/bench_mac_intel main.go
+
+      - name: Quick Test on GitHub Runner
+        run: |
+          chmod +x dist/bench_linux_amd64
+          ./dist/bench_linux_amd64
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-binaries
+          path: dist/
+
+      - name: Publish to 'latest' Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/* --clobber
+          else
+            gh release create latest dist/* --title "Latest Build" --notes "Auto-built Windows, Linux, and macOS static benchmark binaries"
+          fi
