@@ -207,7 +207,14 @@ func main() {
 	ambN := float64(aeN) / 1e6 / adN.Seconds()
 	fmt.Printf("[3] AES-256 加密吞吐              | 单核: %6.1f MB/s | 全核: %7.1f MB/s (%.2fx)\n", amb1, ambN, ambN/amb1)
 
-	// [4] fpuFn 里加一个计数，每 8 轮主动让出一次（~0.01% 开销，防极端环境饿死 timer）
+	// 4. 8路独立浮点向量算力
+	const vecLen = 16384
+	va := make([]float32, vecLen)
+	vb := make([]float32, vecLen)
+	for i := 0; i < vecLen; i++ {
+		va[i] = float32(i%97) * 0.01
+		vb[i] = float32(i%53) * 0.02
+	}
 	fpuFn := func(_ int, done *atomic.Bool) (int64, float64) {
 		var flops int64
 		var acc float32
@@ -235,8 +242,79 @@ func main() {
 		}
 		return flops, float64(acc)
 	}
+	fp1, fd1, fs1 := runTimed(1500*time.Millisecond, 1, fpuFn)
+	fpN, fdN, fsN := runTimed(1500*time.Millisecond, cpus, fpuFn)
+	globalCheck += fs1 + fsN
+	gf1 := float64(fp1) / 1e9 / fd1.Seconds()
+	gfN := float64(fpN) / 1e9 / fdN.Seconds()
+	fmt.Printf("[4] 8路浮点并行算力 (FP32)        | 单核: %5.2f GFLOPS | 全核: %6.2f GFLOPS (%.2fx)\n", gf1, gfN, gfN/gf1)
 
-	// [5] 带宽测试：按 4MB 子块拷贝 + 每轮 Gosched，彻底避免全核 memmove 饿死调度器
+	// 5. 内存延迟 + 按核动态扩容并发带宽（分段实时输出）
+	totalMem := cpus * 32 * 1024 * 1024
+	if totalMem < 256*1024*1024 {
+		totalMem = 256 * 1024 * 1024
+	}
+	if totalMem > 1024*1024*1024 {
+		totalMem = 1024 * 1024 * 1024
+	}
+	fmt.Printf("[5] 内存性能 (128MB延迟+%dMB带宽) | ", totalMem/(1024*1024))
+
+	const ptrElems = 32 * 1024 * 1024 // 128 MB
+	const stride = 16                 // 按 64 字节缓存行步长建环，建表提速 20 倍
+	const numLines = ptrElems / stride
+
+	nodes := make([]uint32, numLines)
+	for i := range nodes {
+		nodes[i] = uint32(i)
+	}
+	var seed uint64 = 0x123456789abcdef0
+	for i := numLines - 1; i > 0; i-- {
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		j := int(seed % uint64(i))
+		nodes[i], nodes[j] = nodes[j], nodes[i]
+	}
+	perm := make([]uint32, ptrElems)
+	for i := 0; i < numLines; i++ {
+		perm[i*stride] = nodes[i] * stride
+	}
+	nodes = nil
+
+	const hops = 8_000_000
+	idx := uint32(0)
+	tLat := time.Now()
+	for i := 0; i < hops; i++ {
+		idx = perm[idx]
+	}
+	nsPerHop := float64(time.Since(tLat).Nanoseconds()) / float64(hops)
+	globalCheck += float64(idx & 0xff)
+	perm = nil
+	runtime.GC()
+	fmt.Printf("延迟: %5.1f ns | ", nsPerHop)
+
+	chunk := (totalMem / cpus) &^ 4095
+	src := make([]byte, totalMem)
+	dst := make([]byte, totalMem)
+	var initWg sync.WaitGroup
+	for w := 0; w < cpus; w++ {
+		initWg.Add(1)
+		go func(id int) {
+			defer initWg.Done()
+			start := id * chunk
+			end := start + chunk
+			if id == cpus-1 {
+				end = totalMem
+			}
+			for i := start; i < end; i += 4096 {
+				src[i] = 1
+				dst[i] = 1
+			}
+		}(w)
+	}
+	initWg.Wait()
+
+	// 按 4MB 子块拷贝 + 每轮主动让出调度点，防止全核 memmove 饿死定时器
 	const bwSubBlock = 4 * 1024 * 1024
 
 	bwSingleFn := func(_ int, done *atomic.Bool) (int64, float64) {
@@ -254,7 +332,6 @@ func main() {
 		}
 		return copied, float64(dst[totalMem-1])
 	}
-
 	bwMultiFn := func(id int, done *atomic.Bool) (int64, float64) {
 		s := src[id*chunk : (id+1)*chunk]
 		d := dst[id*chunk : (id+1)*chunk]
@@ -272,6 +349,17 @@ func main() {
 		}
 		return copied, float64(d[len(d)-1])
 	}
+	m1, md1, ms1 := runTimed(1200*time.Millisecond, 1, bwSingleFn)
+	globalCheck += ms1
+	gb1 := float64(m1) / 1e9 / md1.Seconds()
+	fmt.Printf("单核: %5.1f GB/s | ", gb1)
+
+	mN, mdN, msN := runTimed(1500*time.Millisecond, cpus, bwMultiFn)
+	globalCheck += msN
+	gbN := float64(mN) / 1e9 / mdN.Seconds()
+	fmt.Printf("全核: %5.1f GB/s\n", gbN)
+	src, dst = nil, nil
+	runtime.GC()
 
 	// 6. 10秒持续满载烤机（精确耗时采样）
 	fmt.Printf("[6] 10秒持续满载烤机 (每秒算力曲线，单位 M-ops/s):\n    ")
