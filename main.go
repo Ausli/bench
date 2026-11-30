@@ -244,7 +244,7 @@ func main() {
 	gfN := float64(fpN) / 1e9 / fdN.Seconds()
 	fmt.Printf("[4] 8路浮点并行算力 (FP32)        | 单核: %5.2f GFLOPS | 全核: %6.2f GFLOPS (%.2fx)\n", gf1, gfN, gfN/gf1)
 
-	// 5. 内存延迟 + 并发带宽
+	// 5. 内存延迟 + 按核动态扩容并发带宽
 	const ptrElems = 32 * 1024 * 1024
 	perm := make([]uint32, ptrElems)
 	for i := range perm {
@@ -269,13 +269,37 @@ func main() {
 	perm = nil
 	runtime.GC()
 
-	const totalMem = 256 * 1024 * 1024
+	// 动态计算内存规模：每核 32MB，保底 256MB，最高封顶 1024MB（总占用最高 2GB）
+	totalMem := cpus * 32 * 1024 * 1024
+	if totalMem < 256*1024*1024 {
+		totalMem = 256 * 1024 * 1024
+	}
+	if totalMem > 1024*1024*1024 {
+		totalMem = 1024 * 1024 * 1024
+	}
+	chunk := (totalMem / cpus) &^ 4095
+
 	src := make([]byte, totalMem)
 	dst := make([]byte, totalMem)
-	for i := 0; i < totalMem; i += 4096 {
-		src[i] = 1
-		dst[i] = 1
+	// 多核并行首次触页，保证跨 NUMA 节点内存分布均衡
+	var initWg sync.WaitGroup
+	for w := 0; w < cpus; w++ {
+		initWg.Add(1)
+		go func(id int) {
+			defer initWg.Done()
+			start := id * chunk
+			end := start + chunk
+			if id == cpus-1 {
+				end = totalMem
+			}
+			for i := start; i < end; i += 4096 {
+				src[i] = 1
+				dst[i] = 1
+			}
+		}(w)
 	}
+	initWg.Wait()
+
 	bwSingleFn := func(_ int, done *atomic.Bool) (int64, float64) {
 		var copied int64
 		for !done.Load() {
@@ -285,7 +309,6 @@ func main() {
 		return copied, float64(dst[totalMem-1])
 	}
 	bwMultiFn := func(id int, done *atomic.Bool) (int64, float64) {
-		chunk := (totalMem / cpus) &^ 4095
 		s := src[id*chunk : (id+1)*chunk]
 		d := dst[id*chunk : (id+1)*chunk]
 		var copied int64
@@ -300,11 +323,11 @@ func main() {
 	globalCheck += ms1 + msN
 	gb1 := float64(m1) / 1e9 / md1.Seconds()
 	gbN := float64(mN) / 1e9 / mdN.Seconds()
-	fmt.Printf("[5] 内存性能 (128MB随机延迟+带宽) | 延迟: %5.1f ns | 单核: %5.1f GB/s | 全核: %5.1f GB/s\n", nsPerHop, gb1, gbN)
+	fmt.Printf("[5] 内存性能 (128MB延迟+%dMB带宽) | 延迟: %5.1f ns | 单核: %5.1f GB/s | 全核: %5.1f GB/s\n", totalMem/(1024*1024), nsPerHop, gb1, gbN)
 	src, dst = nil, nil
 	runtime.GC()
 
-	// 6. 10秒持续满载烤机
+	// 6. 10秒持续满载烤机（精确耗时采样）
 	fmt.Printf("[6] 10秒持续满载烤机 (每秒算力曲线，单位 M-ops/s):\n    ")
 	counters := make([]PaddedCounter, cpus)
 	var stopStress atomic.Bool
@@ -317,7 +340,7 @@ func main() {
 			defer wgStress.Done()
 			x := 1.0001 + float64(id)*0.001
 			y := uint64(id + 1)
-			const batch = 2_000_000
+			const batch = 500_000
 			for !stopStress.Load() {
 				for i := 0; i < batch; i++ {
 					x = x*1.0000001 + 0.0000001
@@ -334,13 +357,17 @@ func main() {
 
 	rates := make([]float64, 10)
 	var prev int64
+	tLast := time.Now()
 	for sec := 0; sec < 10; sec++ {
 		time.Sleep(1 * time.Second)
 		var cur int64
 		for i := 0; i < cpus; i++ {
 			cur += counters[i].val.Load()
 		}
-		rate := float64(cur-prev) / 1e6
+		now := time.Now()
+		elapsed := now.Sub(tLast).Seconds()
+		tLast = now
+		rate := float64(cur-prev) / elapsed / 1e6
 		prev = cur
 		rates[sec] = rate
 		fmt.Printf("%.0f ", rate)
