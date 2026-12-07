@@ -2,21 +2,58 @@ name: Cross-Platform Smoke Test
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定要测试并转正的 Tag（留空则自动取最新 Pre-release）'
+        required: false
+        type: string
   workflow_run:
     workflows: ["Build Benchmark Binaries"]
     types: [completed]
-
-permissions:
-  contents: read
 
 concurrency:
   group: smoke-test
   cancel-in-progress: true
 
 jobs:
+  resolve:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+    steps:
+      - name: Resolve Pre-release Tag
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ -n "$HEAD_SHA" ]; then
+            TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=20" \
+              --jq "[.[] | select(.prerelease == true and .target_commitish == \"${HEAD_SHA}\")][0].tag_name // \"\"")
+          else
+            TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=20" \
+              --jq '[.[] | select(.prerelease == true)][0].tag_name // ""')
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "Error: 找不到对应的 Pre-release Tag" >&2
+            exit 1
+          fi
+
+          echo "Target tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
   smoke-test:
     name: Smoke Test (${{ matrix.bin }})
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    needs: resolve
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +76,33 @@ jobs:
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          gh release download latest -R "${{ github.repository }}" -p "${{ matrix.bin }}" --clobber
+          gh release download "$TAG" -R "${{ github.repository }}" -p "${{ matrix.bin }}" --clobber
           chmod +x "${{ matrix.bin }}"
           "./${{ matrix.bin }}" -quick < /dev/null
+
+  promote:
+    name: Promote to Official Release
+    needs: [resolve, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Mark Release as Official & Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          SHA=$(gh api "repos/${{ github.repository }}/commits/${TAG}" --jq '.sha[:7]' 2>/dev/null || true)
+          if [ -n "$SHA" ]; then
+            HEADER="Auto-built static benchmark binaries (commit: \`${SHA}\`)."
+          else
+            HEADER="Auto-built static benchmark binaries."
+          fi
+          NOTES=$(printf '%s\n\n✅ Passed 5-platform smoke tests (linux/windows amd64+arm64, darwin arm64).' "$HEADER")
+
+          gh release edit "$TAG" -R "${{ github.repository }}" \
+            --prerelease=false \
+            --latest \
+            --notes "$NOTES"
