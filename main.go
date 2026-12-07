@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"flag"
 	"fmt"
 	"io"
 	"runtime"
@@ -172,13 +173,40 @@ func makeRealisticData(size int) []byte {
 }
 
 func main() {
+	quick := flag.Bool("quick", false, "快速冒烟测试模式（缩短各项耗时与内存规模）")
+	flag.Parse()
+
+	warmupDur := 300 * time.Millisecond
+	compDur := 2000 * time.Millisecond
+	hashDur := 1200 * time.Millisecond
+	fpuDur := 1500 * time.Millisecond
+	bw1Dur := 1200 * time.Millisecond
+	bwNDur := 1500 * time.Millisecond
+	ptrElems := 32 * 1024 * 1024 // 128 MB
+	hops := 8_000_000
+	stressTick := 1 * time.Second
+	stressBatch := int64(500_000)
+
+	if *quick {
+		warmupDur = 20 * time.Millisecond
+		compDur = 100 * time.Millisecond
+		hashDur = 100 * time.Millisecond
+		fpuDur = 100 * time.Millisecond
+		bw1Dur = 100 * time.Millisecond
+		bwNDur = 100 * time.Millisecond
+		ptrElems = 256 * 1024 // 1 MB
+		hops = 100_000
+		stressTick = 50 * time.Millisecond
+		stressBatch = 20_000
+	}
+
 	cpus := runtime.NumCPU()
 	fmt.Printf("=================================================================\n")
 	fmt.Printf("综合性能基准测试 | 系统: %s/%s | 逻辑核数: %d\n", runtime.GOOS, runtime.GOARCH, cpus)
 	fmt.Printf("关键指令集: %s\n", detectISA())
 	fmt.Printf("=================================================================\n")
 
-	globalCheck := warmupCPU(cpus, 300*time.Millisecond)
+	globalCheck := warmupCPU(cpus, warmupDur)
 
 	// 1. 数据压缩 (DEFLATE)
 	compSrc := makeRealisticData(512 * 1024)
@@ -198,8 +226,8 @@ func main() {
 			return bytesDone, float64(bytesDone & 0xff)
 		}
 	}
-	c1, d1, s1 := runTimed(2000*time.Millisecond, 1, makeCompWorker)
-	cN, dN, sN := runTimed(2000*time.Millisecond, cpus, makeCompWorker)
+	c1, d1, s1 := runTimed(compDur, 1, makeCompWorker)
+	cN, dN, sN := runTimed(compDur, cpus, makeCompWorker)
 	globalCheck += s1 + sN
 	mb1 := float64(c1) / 1e6 / d1.Seconds()
 	mbN := float64(cN) / 1e6 / dN.Seconds()
@@ -224,8 +252,8 @@ func main() {
 			return bytesDone, acc
 		}
 	}
-	sh1, sd1, ss1 := runTimed(1200*time.Millisecond, 1, makeShaWorker)
-	shN, sdN, ssN := runTimed(1200*time.Millisecond, cpus, makeShaWorker)
+	sh1, sd1, ss1 := runTimed(hashDur, 1, makeShaWorker)
+	shN, sdN, ssN := runTimed(hashDur, cpus, makeShaWorker)
 	globalCheck += ss1 + ssN
 	smb1 := float64(sh1) / 1e6 / sd1.Seconds()
 	smbN := float64(shN) / 1e6 / sdN.Seconds()
@@ -251,8 +279,8 @@ func main() {
 			return bytesDone, float64(buf[0])
 		}
 	}
-	ae1, ad1, as1 := runTimed(1200*time.Millisecond, 1, makeAesWorker)
-	aeN, adN, asN := runTimed(1200*time.Millisecond, cpus, makeAesWorker)
+	ae1, ad1, as1 := runTimed(hashDur, 1, makeAesWorker)
+	aeN, adN, asN := runTimed(hashDur, cpus, makeAesWorker)
 	globalCheck += as1 + asN
 	amb1 := float64(ae1) / 1e6 / ad1.Seconds()
 	ambN := float64(aeN) / 1e6 / adN.Seconds()
@@ -295,8 +323,8 @@ func main() {
 			return flops, float64(acc)
 		}
 	}
-	fp1, fd1, fs1 := runTimed(1500*time.Millisecond, 1, makeFpuWorker)
-	fpN, fdN, fsN := runTimed(1500*time.Millisecond, cpus, makeFpuWorker)
+	fp1, fd1, fs1 := runTimed(fpuDur, 1, makeFpuWorker)
+	fpN, fdN, fsN := runTimed(fpuDur, cpus, makeFpuWorker)
 	globalCheck += fs1 + fsN
 	gf1 := float64(fp1) / 1e9 / fd1.Seconds()
 	gfN := float64(fpN) / 1e9 / fdN.Seconds()
@@ -304,17 +332,23 @@ func main() {
 
 	// 5. 内存延迟 + 按核动态扩容并发带宽（分段实时输出）
 	totalMem := cpus * 32 * 1024 * 1024
-	if totalMem < 256*1024*1024 {
-		totalMem = 256 * 1024 * 1024
+	if *quick {
+		totalMem = 16 * 1024 * 1024
+		if minMem := cpus * 64 * 1024; totalMem < minMem {
+			totalMem = minMem
+		}
+	} else {
+		if totalMem < 256*1024*1024 {
+			totalMem = 256 * 1024 * 1024
+		}
+		if totalMem > 1024*1024*1024 {
+			totalMem = 1024 * 1024 * 1024
+		}
 	}
-	if totalMem > 1024*1024*1024 {
-		totalMem = 1024 * 1024 * 1024
-	}
-	fmt.Printf("[5] 内存性能 (128MB延迟+%dMB带宽) | ", totalMem/(1024*1024))
+	fmt.Printf("[5] 内存性能 (%dMB延迟+%dMB带宽) | ", (ptrElems*4)/(1024*1024), totalMem/(1024*1024))
 
-	const ptrElems = 32 * 1024 * 1024 // 128 MB
-	const stride = 16                 // 按 64 字节缓存行步长建环，建表提速 20 倍
-	const numLines = ptrElems / stride
+	const stride = 16 // 按 64 字节缓存行步长建环，建表提速 20 倍
+	numLines := ptrElems / stride
 
 	nodes := make([]uint32, numLines)
 	for i := range nodes {
@@ -334,7 +368,6 @@ func main() {
 	}
 	nodes = nil
 
-	const hops = 8_000_000
 	idx := uint32(0)
 	tLat := time.Now()
 	for i := 0; i < hops; i++ {
@@ -406,20 +439,24 @@ func main() {
 			return copied, float64(d[len(d)-1])
 		}
 	}
-	m1, md1, ms1 := runTimed(1200*time.Millisecond, 1, makeBwSingleWorker)
+	m1, md1, ms1 := runTimed(bw1Dur, 1, makeBwSingleWorker)
 	globalCheck += ms1
 	gb1 := float64(m1) / 1e9 / md1.Seconds()
 	fmt.Printf("单核: %5.1f GB/s | ", gb1)
 
-	mN, mdN, msN := runTimed(1500*time.Millisecond, cpus, makeBwMultiWorker)
+	mN, mdN, msN := runTimed(bwNDur, cpus, makeBwMultiWorker)
 	globalCheck += msN
 	gbN := float64(mN) / 1e9 / mdN.Seconds()
 	fmt.Printf("全核: %5.1f GB/s\n", gbN)
 	src, dst = nil, nil
 	runtime.GC()
 
-	// 6. 10秒持续满载烤机（精确耗时采样）
-	fmt.Printf("[6] 10秒持续满载烤机 (每秒算力曲线，单位 M-ops/s):\n    ")
+	// 6. 持续满载烤机（精确耗时采样）
+	if *quick {
+		fmt.Printf("[6] 快速持续满载烤机 (10次采样算力曲线，单位 M-ops/s):\n    ")
+	} else {
+		fmt.Printf("[6] 10秒持续满载烤机 (每秒算力曲线，单位 M-ops/s):\n    ")
+	}
 	counters := make([]PaddedCounter, cpus)
 	var stopStress atomic.Bool
 	var wgStress sync.WaitGroup
@@ -431,16 +468,15 @@ func main() {
 			defer wgStress.Done()
 			x := 1.0001 + float64(id)*0.001
 			y := uint64(id + 1)
-			const batch = 500_000
 			for !stopStress.Load() {
-				for i := 0; i < batch; i++ {
+				for i := int64(0); i < stressBatch; i++ {
 					x = x*1.0000001 + 0.0000001
 					y = y*6364136223846793005 + 1442695040888963407
 					if x > 1e6 {
 						x = 1.0001
 					}
 				}
-				counters[id].val.Add(batch)
+				counters[id].val.Add(stressBatch)
 				runtime.Gosched()
 			}
 			stressRes[id] = x + float64(y&0xff)
@@ -451,7 +487,7 @@ func main() {
 	var prev int64
 	tLast := time.Now()
 	for sec := 0; sec < 10; sec++ {
-		time.Sleep(1 * time.Second)
+		time.Sleep(stressTick)
 		var cur int64
 		for i := 0; i < cpus; i++ {
 			cur += counters[i].val.Load()
@@ -477,7 +513,11 @@ func main() {
 		}
 	}
 	steady := (rates[7] + rates[8] + rates[9]) / 3.0
-	fmt.Printf("\n    -> 峰值: %.0f | 稳态(末3秒均): %.0f | 性能保持率: %.1f%% (校验=%.0f)\n", peak, steady, (steady/peak)*100, globalCheck)
+	retention := 0.0
+	if peak > 0 {
+		retention = (steady / peak) * 100
+	}
+	fmt.Printf("\n    -> 峰值: %.0f | 稳态(末3次均): %.0f | 性能保持率: %.1f%% (校验=%.0f)\n", peak, steady, retention, globalCheck)
 	fmt.Printf("=================================================================\n")
 	pauseIfNeeded()
 }
