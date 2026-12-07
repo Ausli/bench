@@ -63,9 +63,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           DATE="v$(TZ=Asia/Shanghai date +%Y.%m.%d)"
-          LAST=$(git ls-remote --tags origin "refs/tags/${DATE}.rc*" \
-            | awk -F'[.]rc' '$NF ~ /^[0-9]+$/ { n = $NF + 0; if (n > max) max = n } END { print max + 0 }')
-          TAG="${DATE}.rc$((LAST + 1))"
+          LAST=$(git ls-remote --tags origin "refs/tags/${DATE}.*" \
+            | awk -F'.' '$NF ~ /^[0-9]+$/ { n = $NF + 0; if (n > max) max = n } END { print max + 0 }')
+          TAG=$(printf "%s.%02d" "$DATE" "$((LAST + 1))")
           NOTES=$(printf 'Auto-built static benchmark binaries (commit: `%s`).\n\n⏳ Pending 5-platform smoke tests before promotion to official release.' "${GITHUB_SHA::7}")
 
           gh release create "$TAG" dist/* \
