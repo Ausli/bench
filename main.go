@@ -479,4 +479,5 @@ func main() {
 	steady := (rates[7] + rates[8] + rates[9]) / 3.0
 	fmt.Printf("\n    -> 峰值: %.0f | 稳态(末3秒均): %.0f | 性能保持率: %.1f%% (校验=%.0f)\n", peak, steady, (steady/peak)*100, globalCheck)
 	fmt.Printf("=================================================================\n")
+	pauseIfNeeded()
 }
