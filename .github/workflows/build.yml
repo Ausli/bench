@@ -5,16 +5,24 @@ on:
   push:
     branches: [ main, master ]
     paths:
-      - 'main.go'
+      - '**.go'
       - 'go.mod'
+      - 'go.sum'
       - '.github/workflows/**'
 
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -26,24 +34,38 @@ jobs:
           cache: true
           cache-dependency-path: 'go.mod'
 
-      - name: Fetch Dependencies & Build
+      - name: Vet & Build
         run: |
-          go mod tidy
+          go vet ./...
           mkdir -p dist
 
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/bench_windows_amd64.exe main.go
-          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="-s -w" -o dist/bench_windows_arm64.exe main.go
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o dist/bench_linux_amd64 main.go
-          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -ldflags="-s -w" -o dist/bench_linux_arm64 main.go
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -ldflags="-s -w" -o dist/bench_mac_arm64 main.go
+          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/arm64; do
+            goos=${target%/*}
+            goarch=${target#*/}
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            GOOS=$goos GOARCH=$goarch go build -trimpath -ldflags="-s -w" -o "dist/bench_${goos}_${goarch}${ext}" .
+          done
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: bench-binaries
           path: dist/
+          retention-days: 14
 
       - name: Publish to 'latest' Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload latest dist/* --clobber 2>/dev/null || gh release create latest dist/* --title "Latest Build" --notes "Auto-built static benchmark binaries"
+        run: |
+          NOTES="Auto-built static benchmark binaries (commit: ${GITHUB_SHA::7})"
+          if gh release view latest >/dev/null 2>&1; then
+            git tag -f latest
+            git push -f origin latest
+            gh release upload latest dist/* --clobber
+            gh release edit latest --notes "$NOTES"
+          else
+            gh release create latest dist/* --title "Latest Build" --notes "$NOTES"
+          fi
