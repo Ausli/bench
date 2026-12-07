@@ -3,7 +3,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/Ausli/bench/build.yml?label=Build)](https://github.com/Ausli/bench/actions/workflows/build.yml)
 [![Smoke Test](https://img.shields.io/github/actions/workflow/status/Ausli/bench/smoke-test.yml?label=Smoke%20Test)](https://github.com/Ausli/bench/actions/workflows/smoke-test.yml)
 [![Release](https://img.shields.io/github/v/release/Ausli/bench?label=Release&color=blue)](https://github.com/Ausli/bench/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#快速运行)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-00ADD8)](#快速运行)
 
 基于 Go 静态编译的**零依赖单文件**综合基准测试工具，全程约 **22 秒**。屏蔽 Python / NumPy / BLAS 等外部库与系统版本差异，用于在本地电脑、开发板与云服务器（VPS / Google Colab）之间进行公平的横向性能对比。
 
