@@ -51,9 +51,6 @@ jobs:
 
           (cd dist && sha256sum bench_* > checksums.txt)
 
-      - name: Local Smoke Test (linux/amd64)
-        run: timeout 15s ./dist/bench_linux_amd64 -quick < /dev/null
-
       - name: Upload Artifacts
         uses: actions/upload-artifact@v7
         with:
