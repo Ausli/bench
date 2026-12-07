@@ -9,7 +9,7 @@
 
 ## 快速运行
 
-以下直链均自动指向**通过 5 平台真机冒烟测试的最新正式版**；手动下载或查看历史版本请前往 [Releases](https://github.com/Ausli/bench/releases/latest)。
+以下直链均自动指向**通过 5 平台真机冒烟测试的最新正式版**；手动下载或查看文件 SHA-256 校验值请前往 [Releases](https://github.com/Ausli/bench/releases/latest)。
 
 ### Linux
 
@@ -47,24 +47,7 @@ curl.exe -fsSL https://github.com/Ausli/bench/releases/latest/download/bench_win
 !curl -fsSL https://github.com/Ausli/bench/releases/latest/download/bench_linux_amd64 -o bench && chmod +x bench && ./bench
 ```
 
-<details>
-<summary>命令行参数与 SHA-256 校验</summary>
-
-**命令行参数**
-
-* 无参数：标准基准测试（约 22 秒，含 128 MB 延迟测试与 10 秒持续烤机）
-* `-quick`：快速冒烟模式（约 1.5 秒，按比例收缩耗时与内存规模），示例：`./bench -quick`
-
-**文件完整性校验**
-
-```bash
-# 以 linux/amd64 为例（保留原始文件名）
-curl -fsSLO https://github.com/Ausli/bench/releases/latest/download/bench_linux_amd64
-curl -fsSLO https://github.com/Ausli/bench/releases/latest/download/checksums.txt
-sha256sum -c --ignore-missing checksums.txt
-```
-
-</details>
+> 附加 `-quick` 参数（如 `./bench -quick`）可启用约 1.5 秒的快速冒烟模式，用于快速确认目标环境可正常运行。
 
 ## 测试项目与指标解读
 
@@ -83,6 +66,6 @@ sha256sum -c --ignore-missing checksums.txt
 
 ## 构建与发布
 
-1. **自动编译预发布**：推送 `*.go`、`go.mod` 或 `build.yml` 后，自动静态交叉编译 5 个平台产物并生成 `checksums.txt`，按北京时间递增发布为 `vYYYY.MM.DD.rcN`（Pre-release）。
+1. **自动编译预发布**：推送 `*.go`、`go.mod` 或 `build.yml` 后，自动静态交叉编译 5 个平台产物，按北京时间递增发布为 `vYYYY.MM.DD.01`（Pre-release）。
 2. **全架构真机验收**：`smoke-test.yml` 自动拉起 `ubuntu-latest`、`ubuntu-24.04-arm`、`windows-latest`、`windows-11-arm`、`macos-latest` 五台原生 Runner 分别下载并实跑 `-quick`。
-3. **自动转正**：5 端全部通过后原地转正并更新 `Latest`；也可前往 [Actions](https://github.com/Ausli/bench/actions) 手动触发任一工作流。
+3. **自动转正或撤回**：5 端全部通过后原地转正并更新 `Latest`；若任一平台失败，自动撤回该 Pre-release 及对应 Tag，不污染正式版。也可前往 [Actions](https://github.com/Ausli/bench/actions) 手动触发任一工作流。
