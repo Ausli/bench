@@ -7,7 +7,7 @@ on:
     paths:
       - '**.go'
       - 'go.mod'
-      - '.github/workflows/**'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: write
@@ -36,7 +36,6 @@ jobs:
       - name: Tidy, Vet & Build
         run: |
           go mod tidy
-          go vet ./...
           mkdir -p dist
 
           for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/arm64; do
@@ -46,10 +45,14 @@ jobs:
             if [ "$goos" = "windows" ]; then
               ext=".exe"
             fi
+            GOOS=$goos GOARCH=$goarch go vet ./...
             GOOS=$goos GOARCH=$goarch go build -trimpath -ldflags="-s -w" -o "dist/bench_${goos}_${goarch}${ext}" .
           done
 
           (cd dist && sha256sum bench_* > checksums.txt)
+
+      - name: Local Smoke Test (linux/amd64)
+        run: timeout 15s ./dist/bench_linux_amd64 -quick < /dev/null
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v7
