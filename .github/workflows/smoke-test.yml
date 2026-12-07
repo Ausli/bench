@@ -106,3 +106,24 @@ jobs:
             --prerelease=false \
             --latest \
             --notes "$NOTES"
+
+  rollback:
+    name: Withdraw Failed Pre-release
+    needs: [resolve, smoke-test]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.smoke-test.result == 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete Pre-release & Tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          IS_PRE=$(gh api "repos/${{ github.repository }}/releases/tags/${TAG}" --jq '.prerelease' 2>/dev/null || echo "false")
+          if [ "$IS_PRE" = "true" ]; then
+            gh release delete "$TAG" -R "${{ github.repository }}" --yes --cleanup-tag
+            echo "Withdrawn failed pre-release and tag: $TAG"
+          else
+            echo "Skip rollback: $TAG is not a pre-release (or already removed)."
+          fi
