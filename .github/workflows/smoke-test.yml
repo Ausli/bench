@@ -1,0 +1,45 @@
+name: Cross-Platform Smoke Test
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Build Benchmark Binaries"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-test
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    name: Smoke Test (${{ matrix.bin }})
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: bench_linux_amd64
+          - os: ubuntu-24.04-arm
+            bin: bench_linux_arm64
+          - os: windows-latest
+            bin: bench_windows_amd64.exe
+          - os: windows-11-arm
+            bin: bench_windows_arm64.exe
+          - os: macos-latest
+            bin: bench_darwin_arm64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Download & Run Smoke Test
+        shell: bash
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest -R "${{ github.repository }}" -p "${{ matrix.bin }}" --clobber
+          chmod +x "${{ matrix.bin }}"
+          "./${{ matrix.bin }}" -quick < /dev/null
